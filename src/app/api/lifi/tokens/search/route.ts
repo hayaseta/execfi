@@ -1,17 +1,36 @@
-// app/api/lifi/tokens/search/route.ts - Token search API endpoint
+// app/api/lifi/tokens/search/route.ts - Backward compatibility layer for LI.FI token search
+// This endpoint now proxies to the new multi-provider system while maintaining the same response format
 
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { searchTokens, LifiError } from "@/lib/lifi-client";
+import { tokenQueryEngine } from "@/lib/token-query-engine";
+import {
+  tokenProviderRegistry,
+  lifiTokenProvider,
+  relayTokenProvider,
+  localTokenProvider
+} from "@/lib/token-providers";
+import type { UnifiedToken } from "@/types/unified-token";
 
-// Request validation schema
+// Initialize providers if not already registered
+if (!tokenProviderRegistry.isProviderActive('lifi')) {
+  tokenProviderRegistry.register(lifiTokenProvider);
+}
+if (!tokenProviderRegistry.isProviderActive('relay')) {
+  tokenProviderRegistry.register(relayTokenProvider);
+}
+if (!tokenProviderRegistry.isProviderActive('local')) {
+  tokenProviderRegistry.register(localTokenProvider);
+}
+
+// Maintain original request validation schema for backward compatibility
 const TokenSearchRequestSchema = z.object({
   symbol: z.string().min(1).max(20).optional(),
   chain: z.number().int().positive().optional(),
   limit: z.number().int().min(1).max(100).default(20),
 });
 
-// Response schema for client-side validation
+// Original response schema for backward compatibility
 const TokenSearchResponseSchema = z.object({
   success: z.boolean(),
   data: z.object({
@@ -60,9 +79,27 @@ const CHAIN_NAMES: Record<number, string> = {
 };
 
 /**
+ * Convert UnifiedToken to legacy LI.FI token format
+ */
+function convertToLegacyFormat(token: UnifiedToken) {
+  return {
+    address: token.address,
+    symbol: token.symbol,
+    name: token.name,
+    chainId: token.chainId,
+    chainName: token.chainName || CHAIN_NAMES[token.chainId] || `Chain ${token.chainId}`,
+    decimals: token.decimals,
+    logoURI: token.logoURI,
+    verified: token.verified,
+    priceUSD: token.priceUSD,
+  };
+}
+
+/**
  * GET /api/lifi/tokens/search
  *
- * Search for tokens across multiple chains using LI.FI
+ * BACKWARD COMPATIBLE endpoint - maintains the same API contract
+ * Now powered by the multi-provider system under the hood
  *
  * Query Parameters:
  * - symbol (optional): Token symbol to search for
@@ -70,17 +107,17 @@ const CHAIN_NAMES: Record<number, string> = {
  * - limit (optional): Maximum number of results (default: 20, max: 100)
  *
  * Returns:
- * - tokens: Array of matching tokens with chain information
+ * - tokens: Array of matching tokens with chain information (in original format)
  * - count: Number of tokens returned
  * - requestId: Unique identifier for this search request
  */
 export async function GET(request: NextRequest) {
-  const requestId = `search_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+  const requestId = `compat_search_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
 
   try {
-    console.log(`🔍 Token search request ${requestId} started`);
+    console.log(`🔍 LI.FI compatible token search request ${requestId} started`);
 
-    // Parse and validate query parameters
+    // Parse and validate query parameters using original schema
     const { searchParams } = new URL(request.url);
     const rawParams = {
       symbol: searchParams.get("symbol") || undefined,
@@ -88,7 +125,7 @@ export async function GET(request: NextRequest) {
       limit: searchParams.get("limit") ? parseInt(searchParams.get("limit")!) : 20,
     };
 
-    console.log(`📋 Search parameters:`, rawParams);
+    console.log(`📋 LI.FI compatible search parameters:`, rawParams);
 
     // Validate request parameters
     const validatedParams = TokenSearchRequestSchema.parse(rawParams);
@@ -104,40 +141,36 @@ export async function GET(request: NextRequest) {
       }, { status: 400 });
     }
 
-    // Call LI.FI token search API
-    const lifiResponse = await searchTokens({
+    // Convert to multi-provider query format
+    const multiProviderParams = {
       symbol: validatedParams.symbol,
-      chain: validatedParams.chain,
+      chainIds: validatedParams.chain ? [validatedParams.chain] : undefined,
       limit: validatedParams.limit,
-    });
+      // Prioritize LI.FI for backward compatibility, but include others for better coverage
+      providers: ['lifi', 'local', 'relay'] as any,
+      deduplicate: true,
+      sortBy: 'confidence' as any,
+      sortOrder: 'desc' as any,
+    };
 
-    console.log(`✅ LI.FI returned ${lifiResponse.tokens.length} tokens`);
+    // Execute multi-provider search
+    console.log(`🚀 Executing multi-provider search for LI.FI compatibility`);
+    const searchResult = await tokenQueryEngine.searchTokens(multiProviderParams);
 
-    // Enhance response with chain names and verification status
-    const enhancedTokens = lifiResponse.tokens.map(token => ({
-      address: token.address,
-      symbol: token.symbol,
-      name: token.name,
-      chainId: token.chainId,
-      chainName: CHAIN_NAMES[token.chainId] || `Chain ${token.chainId}`,
-      decimals: token.decimals,
-      logoURI: token.logoURI,
-      verified: true, // LI.FI tokens are generally verified
-      priceUSD: token.priceUSD,
-    }));
+    if (!searchResult.success) {
+      throw new Error('Multi-provider search failed');
+    }
 
-    // Log successful search
-    console.log(`✅ Token search ${requestId} completed successfully:`, {
-      symbol: validatedParams.symbol,
-      chain: validatedParams.chain,
-      resultCount: enhancedTokens.length,
-    });
+    // Convert unified tokens back to legacy LI.FI format
+    const legacyTokens = searchResult.tokens.map(convertToLegacyFormat);
+
+    console.log(`✅ LI.FI compatible search returned ${legacyTokens.length} tokens from ${searchResult.metadata.providersSuccessful.length} providers`);
 
     const response: TokenSearchResponse = {
       success: true,
       data: {
-        tokens: enhancedTokens,
-        count: enhancedTokens.length,
+        tokens: legacyTokens,
+        count: legacyTokens.length,
         requestId,
       },
     };
@@ -147,28 +180,14 @@ export async function GET(request: NextRequest) {
       headers: {
         "Cache-Control": "public, s-maxage=300, stale-while-revalidate=600", // Cache for 5 minutes
         "X-Request-ID": requestId,
+        "X-Powered-By": "Multi-Provider-System", // Indicate it's powered by the new system
+        "X-Provider-Count": searchResult.metadata.providersSuccessful.length.toString(),
+        "X-Compatibility-Mode": "lifi-legacy",
       },
     });
 
   } catch (error) {
-    console.error(`❌ Token search ${requestId} failed:`, error);
-
-    // Handle LI.FI specific errors
-    if (error instanceof LifiError) {
-      const response: TokenSearchResponse = {
-        success: false,
-        error: {
-          code: error.code,
-          message: error.message,
-          details: error.details,
-        },
-      };
-
-      return NextResponse.json(response, {
-        status: error.status || 500,
-        headers: { "X-Request-ID": requestId },
-      });
-    }
+    console.error(`❌ LI.FI compatible token search ${requestId} failed:`, error);
 
     // Handle validation errors
     if (error instanceof z.ZodError) {
@@ -210,21 +229,22 @@ export async function GET(request: NextRequest) {
 /**
  * POST /api/lifi/tokens/search
  *
- * Batch search for multiple tokens or complex search criteria
+ * BACKWARD COMPATIBLE batch search endpoint
+ * Now powered by the multi-provider system under the hood
  *
  * Body:
  * - searches: Array of search criteria objects
  * - options: Global search options
  */
 export async function POST(request: NextRequest) {
-  const requestId = `batch_search_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+  const requestId = `compat_batch_search_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
 
   try {
-    console.log(`🔍 Batch token search request ${requestId} started`);
+    console.log(`🔍 LI.FI compatible batch token search request ${requestId} started`);
 
     const body = await request.json();
 
-    // Batch search schema
+    // Batch search schema (maintaining original format)
     const BatchSearchSchema = z.object({
       searches: z.array(z.object({
         symbol: z.string().optional(),
@@ -239,15 +259,21 @@ export async function POST(request: NextRequest) {
 
     const validatedBody = BatchSearchSchema.parse(body);
 
-    console.log(`📋 Batch search for ${validatedBody.searches.length} queries`);
+    console.log(`📋 LI.FI compatible batch search for ${validatedBody.searches.length} queries`);
 
-    // Execute all searches in parallel
+    // Convert searches to multi-provider format and execute
     const searchPromises = validatedBody.searches.map(async (searchParams) => {
       try {
-        const result = await searchTokens(searchParams);
+        const result = await tokenQueryEngine.searchTokens({
+          symbol: searchParams.symbol,
+          chainIds: searchParams.chain ? [searchParams.chain] : undefined,
+          limit: searchParams.limit,
+          providers: ['lifi', 'local', 'relay'] as any,
+          deduplicate: true,
+        });
         return result.tokens;
       } catch (error) {
-        console.error(`❌ Individual search failed:`, error);
+        console.error(`❌ Individual compatible search failed:`, error);
         return [];
       }
     });
@@ -274,37 +300,31 @@ export async function POST(request: NextRequest) {
       return a.symbol.localeCompare(b.symbol);
     });
 
-    // Enhance with chain names
-    const enhancedTokens = allTokens.map(token => ({
-      address: token.address,
-      symbol: token.symbol,
-      name: token.name,
-      chainId: token.chainId,
-      chainName: CHAIN_NAMES[token.chainId] || `Chain ${token.chainId}`,
-      decimals: token.decimals,
-      logoURI: token.logoURI,
-      verified: true,
-      priceUSD: token.priceUSD,
-    }));
+    // Convert to legacy format
+    const legacyTokens = allTokens.map(convertToLegacyFormat);
 
-    console.log(`✅ Batch token search ${requestId} completed: ${enhancedTokens.length} unique tokens`);
+    console.log(`✅ LI.FI compatible batch token search ${requestId} completed: ${legacyTokens.length} unique tokens`);
 
     const response: TokenSearchResponse = {
       success: true,
       data: {
-        tokens: enhancedTokens,
-        count: enhancedTokens.length,
+        tokens: legacyTokens,
+        count: legacyTokens.length,
         requestId,
       },
     };
 
     return NextResponse.json(response, {
       status: 200,
-      headers: { "X-Request-ID": requestId },
+      headers: {
+        "X-Request-ID": requestId,
+        "X-Powered-By": "Multi-Provider-System",
+        "X-Compatibility-Mode": "lifi-legacy",
+      },
     });
 
   } catch (error) {
-    console.error(`❌ Batch token search ${requestId} failed:`, error);
+    console.error(`❌ LI.FI compatible batch token search ${requestId} failed:`, error);
 
     const response: TokenSearchResponse = {
       success: false,
