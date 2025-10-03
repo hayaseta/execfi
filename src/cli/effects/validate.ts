@@ -2,8 +2,16 @@
 import type { StepDef } from "../state/types";
 import { validateIntent } from "@/lib/validation";
 import { checkPolicy } from "@/lib/policy/checker";
+import { transferValidateFx } from "./transfer/validate";
 
 export const validateFx: StepDef["onEnter"] = async (ctx, core, dispatch, signal) => {
+  // Route transfers to isolated transfer effect
+  if (ctx.norm?.kind === "native-transfer" || ctx.norm?.kind === "erc20-transfer") {
+    console.log("🔀 [Main Effect] Routing to isolated transfer validation");
+    if (transferValidateFx) {
+      return await transferValidateFx(ctx, core, dispatch, signal);
+    }
+  }
   if (!ctx.norm) {
     dispatch({
       type: "VALIDATE.FAIL",
